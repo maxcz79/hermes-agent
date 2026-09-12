@@ -78,10 +78,67 @@ def _display_name(obj: dict, profile_key: str, default: str = "") -> str:
 
 
 def _send_cmd(chat_id: str, items: list) -> str:
-    """Structured ``/_send <target> json …`` addressing *chat_id* by ID. The bare ``@name`` / ``#[id]``
-    syntax is a display-name lookup that silently drops unresolved names; json.dumps escapes text."""
+    """Build the documented API command for a numeric contact/group ID."""
     target = f"#{chat_id[6:]}" if chat_id.startswith("group:") else f"@{chat_id}"
     return f"/_send {target} json {json.dumps(items)}"
+
+
+def _target_error(chat_id: str) -> Optional[str]:
+    """Reject display names: ``/_send`` ChatRef requires an opaque numeric ID."""
+    raw_id = chat_id[6:] if chat_id.startswith("group:") else chat_id
+    kind = "group" if chat_id.startswith("group:") else "contact"
+    if not raw_id.isdigit():
+        return f"SimpleX {kind} target must be a numeric {kind} ID, got {chat_id!r}"
+    return None
+
+
+def _response_error(resp: dict, fallback: str) -> str:
+    """Extract a useful daemon error from the several ChatError JSON shapes."""
+    def find_message(value: Any) -> Optional[str]:
+        if isinstance(value, dict):
+            for key in ("message", "error", "details"):
+                item = value.get(key)
+                if isinstance(item, str) and item:
+                    return item
+            for item in value.values():
+                if found := find_message(item):
+                    return found
+        elif isinstance(value, list):
+            for item in value:
+                if found := find_message(item):
+                    return found
+        return None
+
+    return find_message(resp.get("chatError", resp)) or fallback
+
+
+def _message_ids(resp: dict) -> List[str]:
+    ids: List[str] = []
+    for item in resp.get("chatItems") or []:
+        if not isinstance(item, dict):
+            continue
+        chat_item = item.get("chatItem") if isinstance(item.get("chatItem"), dict) else item
+        meta = chat_item.get("meta", {}) if isinstance(chat_item, dict) else {}
+        item_id = meta.get("itemId") if isinstance(meta, dict) else None
+        if item_id is not None:
+            ids.append(str(item_id))
+    return ids
+
+
+def _result_from_send_response(resp: Optional[dict], fallback: str) -> SendResult:
+    if resp is None:
+        return SendResult(success=False, error=f"{fallback}: daemon response timed out")
+    if resp.get("type") != "newChatItems":
+        return SendResult(success=False, error=_response_error(resp, fallback), raw_response=resp)
+    ids = _message_ids(resp)
+    if not ids:
+        return SendResult(success=False, error=f"{fallback}: newChatItems contained no itemId", raw_response=resp)
+    return SendResult(
+        success=True,
+        message_id=ids[0],
+        continuation_message_ids=tuple(ids[1:]),
+        raw_response=resp,
+    )
 
 
 async def _cancel_task(task: Optional[asyncio.Task]) -> None:
@@ -439,21 +496,29 @@ class SimplexAdapter(BasePlatformAdapter):
 
     async def _send_items(self, chat_id: str, items: list, error: str) -> SendResult:
         """Send a structured ``/_send`` payload and await the reply."""
+        if target_error := _target_error(chat_id):
+            return SendResult(success=False, error=target_error)
         result = await self._send_command(_send_cmd(chat_id, items))
-        return SendResult(success=True) if result is not None else SendResult(success=False, error=error)
+        return _result_from_send_response(result, error)
 
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
         """Send text; ``MEDIA:<path>`` tags (TTS / audio tools) are stripped and sent as native voice
-        notes or documents. The text send is fire-and-forget: the daemon doesn't always return a corrId
-        reply for chat commands, and waiting would serialise all outbound traffic behind a 30s timeout."""
+        notes or documents. A send succeeds only after the daemon returns ``newChatItems`` with an item ID."""
         media_paths = re.findall(r"MEDIA:(\S+)", content)
         if media_paths:
             content = re.sub(r"MEDIA:\S+", "", content).strip()
+        sent_results: List[SendResult] = []
         if content:
-            cmd_str = _send_cmd(chat_id, [{"msgContent": {"type": "text", "text": content}}])
-            await self._send_ws({"corrId": self._make_corr_id(), "cmd": cmd_str})
+            text_result = await self._send_items(
+                chat_id,
+                [{"msgContent": {"type": "text", "text": content}}],
+                "SimpleX text send failed",
+            )
+            if not text_result.success:
+                return text_result
+            sent_results.append(text_result)
         for path in media_paths:
             if os.path.splitext(path)[1].lower() in _VOICE_TAG_EXTS:
                 media_result = await self.send_voice(chat_id, path)
@@ -461,14 +526,23 @@ class SimplexAdapter(BasePlatformAdapter):
                 media_result = await self.send_document(chat_id, path)
             if not media_result.success:
                 return media_result
-        return SendResult(success=True)
+            sent_results.append(media_result)
+        if not sent_results:
+            return SendResult(success=False, error="SimpleX send contained no text or media")
+        ids = [result.message_id for result in sent_results if result.message_id]
+        return SendResult(
+            success=True,
+            message_id=ids[0] if ids else None,
+            continuation_message_ids=tuple(ids[1:]),
+            raw_response=sent_results[-1].raw_response,
+        )
 
     async def list_channels(self) -> Optional[List[Dict[str, Any]]]:
         """Enumerate contacts and allowed groups for the channel directory.
 
         Returns ``None`` (not ``[]``) when the WebSocket is down or the daemon is unresponsive so
         the directory falls back to session-history discovery instead of wiping known targets.
-        Entry ``id`` values match the send targets: display name for DMs, ``group:<id>`` for groups.
+        Entry ``id`` values match the API send targets: contact ID for DMs, ``group:<id>`` for groups.
         """
         if not self._ws:
             return None
@@ -483,8 +557,7 @@ class SimplexAdapter(BasePlatformAdapter):
             name = _display_name(contact, "profile")
             if contact_id is None and not name:
                 continue
-            # Display name is what the DM send path addresses; fall back to contactId.
-            channels.append({"id": str(name or contact_id), "name": str(name or contact_id), "type": "dm"})
+            channels.append({"id": str(contact_id), "name": str(name or contact_id), "type": "dm"})
         resp = await self._send_command("/groups", timeout=10.0)
         for group in (resp.get("groups") or []) if resp is not None else []:
             if isinstance(group, list) and group:  # groupInfo dict or [groupInfo, groupSummary] pair
@@ -638,14 +711,33 @@ async def _standalone_send(
     ws_url = _get_scoped_secret("SIMPLEX_WS_URL") or extra.get("ws_url", "ws://127.0.0.1:5225")
     if not ws_url:
         return {"error": "SimpleX standalone send: SIMPLEX_WS_URL is required"}
+    if target_error := _target_error(chat_id):
+        return {"error": target_error}
     try:
         payload = {
             "corrId": f"{_CORR_PREFIX}snd-{int(time.time() * 1000)}",
             "cmd": _send_cmd(chat_id, [{"msgContent": {"type": "text", "text": message}}])}
         async with _wsclient.connect(ws_url, open_timeout=10, close_timeout=5) as ws:
             await ws.send(json.dumps(payload))
-            await asyncio.sleep(0.5)  # let the daemon process the command before closing
-        return {"success": True, "platform": "simplex", "chat_id": chat_id}
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 30.0
+            response = None
+            while response is None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError("daemon response timed out")
+                event = json.loads(await asyncio.wait_for(ws.recv(), timeout=remaining))
+                if event.get("corrId") == payload["corrId"]:
+                    response = event.get("resp") if isinstance(event.get("resp"), dict) else event
+        send_result = _result_from_send_response(response, "SimpleX send failed")
+        if not send_result.success:
+            return {"error": f"SimpleX send failed: {send_result.error}"}
+        return {
+            "success": True,
+            "platform": "simplex",
+            "chat_id": chat_id,
+            "message_id": send_result.message_id,
+        }
     except Exception as e:
         return {"error": f"SimpleX send failed: {e}"}
 

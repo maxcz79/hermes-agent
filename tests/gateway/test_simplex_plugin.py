@@ -138,19 +138,57 @@ async def test_send_dm():
     cfg = PlatformConfig(enabled=True, extra={"ws_url": "ws://localhost:5225"})
     adapter = SimplexAdapter(cfg)
 
-    mock_ws = AsyncMock()
-    adapter._ws = mock_ws
+    adapter._send_command = AsyncMock(return_value={
+        "type": "newChatItems",
+        "chatItems": [{"chatItem": {"meta": {"itemId": 123}}}],
+    })
 
-    result = await adapter.send("contact-42", "Hello, SimpleX!")
-    mock_ws.send.assert_called_once()
-    payload = json.loads(mock_ws.send.call_args[0][0])
-    assert payload["cmd"].startswith("/_send @contact-42 json ")
-    msg_content = json.loads(payload["cmd"].split(" json ", 1)[1])[0][
+    result = await adapter.send("42", "Hello, SimpleX!")
+    command = adapter._send_command.await_args.args[0]
+    assert command.startswith("/_send @42 json ")
+    msg_content = json.loads(command.split(" json ", 1)[1])[0][
         "msgContent"
     ]
     assert msg_content == {"type": "text", "text": "Hello, SimpleX!"}
-    assert payload["corrId"].startswith(_CORR_PREFIX)
     assert result.success is True
+    assert result.message_id == "123"
+
+
+@pytest.mark.asyncio
+async def test_send_dm_rejects_display_name_target():
+    adapter = _adapter_with_ws()
+    adapter._send_command = AsyncMock()
+
+    result = await adapter.send("MaX", "This must not be silently dropped")
+
+    assert result.success is False
+    assert "numeric contact ID" in result.error
+    adapter._send_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_dm_propagates_daemon_error():
+    adapter = _adapter_with_ws()
+    adapter._send_command = AsyncMock(return_value={
+        "type": "chatCmdError",
+        "chatError": {"type": "commandError", "message": "Failed reading: empty"},
+    })
+
+    result = await adapter.send("4", "hello")
+
+    assert result.success is False
+    assert "Failed reading: empty" in result.error
+
+
+@pytest.mark.asyncio
+async def test_send_dm_timeout_is_failure():
+    adapter = _adapter_with_ws()
+    adapter._send_command = AsyncMock(return_value=None)
+
+    result = await adapter.send("4", "hello")
+
+    assert result.success is False
+    assert "timed out" in result.error
 
 
 
@@ -168,17 +206,20 @@ async def test_send_group():
     cfg = PlatformConfig(enabled=True, extra={"ws_url": "ws://localhost:5225"})
     adapter = SimplexAdapter(cfg)
 
-    mock_ws = AsyncMock()
-    adapter._ws = mock_ws
+    adapter._send_command = AsyncMock(return_value={
+        "type": "newChatItems",
+        "chatItems": [{"chatItem": {"meta": {"itemId": 456}}}],
+    })
 
-    result = await adapter.send("group:grp-99", "Hello, group!")
-    payload = json.loads(mock_ws.send.call_args[0][0])
-    assert payload["cmd"].startswith("/_send #grp-99 json ")
-    msg_content = json.loads(payload["cmd"].split(" json ", 1)[1])[0][
+    result = await adapter.send("group:99", "Hello, group!")
+    command = adapter._send_command.await_args.args[0]
+    assert command.startswith("/_send #99 json ")
+    msg_content = json.loads(command.split(" json ", 1)[1])[0][
         "msgContent"
     ]
     assert msg_content == {"type": "text", "text": "Hello, group!"}
     assert result.success is True
+    assert result.message_id == "456"
 
 
 # ---------------------------------------------------------------------------
@@ -220,8 +261,8 @@ async def test_list_channels_contacts_and_groups():
     adapter._send_command = fake_send_command
     channels = await adapter.list_channels()
 
-    assert {"id": "alice", "name": "alice", "type": "dm"} in channels
-    assert {"id": "bob", "name": "bob", "type": "dm"} in channels
+    assert {"id": "1", "name": "alice", "type": "dm"} in channels
+    assert {"id": "2", "name": "bob", "type": "dm"} in channels
     assert {"id": "group:7", "name": "friends", "type": "group"} in channels
     assert {"id": "group:9", "name": "work", "type": "group"} in channels
 
@@ -307,6 +348,15 @@ async def test_standalone_send_defaults_to_local_daemon(monkeypatch):
         async def send(self, payload):
             sent_payloads.append(json.loads(payload))
 
+        async def recv(self):
+            return json.dumps({
+                "corrId": sent_payloads[0]["corrId"],
+                "resp": {
+                    "type": "newChatItems",
+                    "chatItems": [{"chatItem": {"meta": {"itemId": 789}}}],
+                },
+            })
+
     def fake_connect(url, **kwargs):
         assert url == "ws://127.0.0.1:5225"
         assert kwargs["open_timeout"] == 10
@@ -316,13 +366,42 @@ async def test_standalone_send_defaults_to_local_daemon(monkeypatch):
     import websockets
     monkeypatch.setattr(websockets, "connect", fake_connect)
 
-    result = await _standalone_send(pconfig, "contact-42", "hi")
-    assert result == {"success": True, "platform": "simplex", "chat_id": "contact-42"}
-    assert sent_payloads[0]["cmd"].startswith("/_send @contact-42 json ")
+    result = await _standalone_send(pconfig, "42", "hi")
+    assert result == {"success": True, "platform": "simplex", "chat_id": "42", "message_id": "789"}
+    assert sent_payloads[0]["cmd"].startswith("/_send @42 json ")
     msg_content = json.loads(
         sent_payloads[0]["cmd"].split(" json ", 1)[1]
     )[0]["msgContent"]
     assert msg_content == {"type": "text", "text": "hi"}
+
+
+@pytest.mark.asyncio
+async def test_standalone_send_propagates_daemon_error(monkeypatch):
+    pconfig = MagicMock()
+    pconfig.extra = {"ws_url": "ws://localhost:5225"}
+
+    class DummyWs:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+        async def send(self, payload):
+            self.payload = json.loads(payload)
+
+        async def recv(self):
+            return json.dumps({
+                "corrId": self.payload["corrId"],
+                "resp": {"type": "chatCmdError", "chatError": {"message": "bad target"}},
+            })
+
+    import websockets
+    monkeypatch.setattr(websockets, "connect", lambda *args, **kwargs: DummyWs())
+
+    result = await _standalone_send(pconfig, "4", "hi")
+
+    assert result == {"error": "SimpleX send failed: bad target"}
 
 
 @pytest.mark.asyncio

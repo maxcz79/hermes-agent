@@ -526,7 +526,18 @@ def _write_zip_entries(
                 if track_bytes:
                     total_bytes += abs_path.stat().st_size
         except (PermissionError, OSError, ValueError) as exc:
-            on_error(rel_path, exc)
+            # Cron retention/worker cleanup can unlink these runtime artifacts
+            # after the scan. Never suppress missing config, jobs, sessions, or
+            # SQLite failures, nor permission/I/O errors even in runtime trees.
+            if (isinstance(exc, FileNotFoundError)
+                    and abs_path.suffix != ".db"
+                    and rel_path.parts[:2] in {
+                        ("cron", "output"), ("cron", "external-workers")
+                    }):
+                logger.info("backup skipped vanished cron runtime file: %s", rel_path)
+                print(f"  Skipped vanished cron runtime file: {rel_path}")
+            else:
+                on_error(rel_path, exc)
             continue
         if i % 500 == 0:
             on_progress(i)
